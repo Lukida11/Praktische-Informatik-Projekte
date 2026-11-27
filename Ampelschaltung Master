@@ -1,0 +1,379 @@
+// =====================================================================
+// AMPEL-ARDUINO (Empfänger)
+// Steuert eine Kreuzung mit zwei Ampeln (A und B), je mit
+// Fußgängerampel. Die Phasenzeit lässt sich mit einem Drehencoder
+// einstellen und wird auf einem LCD angezeigt. Der Wechsel erfolgt
+//   - automatisch nach Ablauf der Zeit, oder
+//   - vorzeitig per Taster (am Board ODER per Funk vom Sender).
+// =====================================================================
+
+#include <Wire.h>               // I2C-Bus (für LCD und PCF8574)
+#include <LiquidCrystal_I2C.h>  // LCD mit I2C-Adapter
+#include "PCF8574.h"            // Port-Erweiterung: 8 zusätzliche Ausgänge über I2C
+#include <SPI.h>                // SPI-Bus für das Funkmodul
+#include <RF24.h>               // nRF24L01-Funkmodul
+
+// ==================== EINSTELLUNG ====================
+// true = Funk benutzen, false = Funk komplett aus (zum Testen)
+const bool FUNK_AKTIV = true;
+
+// ==================== BAUTEILE ====================
+LiquidCrystal_I2C lcd(0x27, 16, 2);   // LCD an I2C-Adresse 0x27, 16 Zeichen x 2 Zeilen
+PCF8574 pcf(0x21);                    // Port-Erweiterung an I2C-Adresse 0x21
+RF24 radio(9, 10);                    // CE = Pin 9, CSN = Pin 10
+const byte adresse[6] = "AMPEL";      // Funkadresse (beim Sender gleich)
+
+// ==================== PINS ====================
+// Drehencoder (Pins A0-A2 werden hier als normale digitale Pins benutzt)
+const int pinCLK = A0;                // Impulsleitung A des Encoders
+const int pinDT  = A1;                // Impulsleitung B (Vergleich mit CLK -> Drehrichtung)
+const int pinSW  = A2;                // Knopf im Encoder (Druckschalter)
+
+// Ampel A hängt am PCF8574. ACHTUNG: dort ist es invertiert!
+// LOW = LED AN, HIGH = LED AUS
+const int PCFArot   = 0;              // Ampel A rot
+const int PCFAgelb  = 1;              // Ampel A gelb
+const int PCFAgruen = 2;              // Ampel A grün
+const int PCFarot   = 3;              // Fußgänger A rot
+const int PCFagruen = 4;              // Fußgänger A grün
+
+// Ampel B hängt direkt am Arduino: normal, HIGH = LED AN, LOW = AUS
+const int Brot   = 4;                 // Ampel B rot
+const int Bgelb  = 5;                 // Ampel B gelb
+const int Bgruen = 6;                 // Ampel B grün
+const int brot   = 7;                 // Fußgänger B rot
+const int bgruen = 8;                 // Fußgänger B grün
+
+// Taster am Board (gegen GND, mit Pullup)
+const int T1 = 2;                     // Wechsel von Ampel A auf B auslösen
+const int T2 = 3;                     // Wechsel von Ampel B auf A auslösen
+
+// ==================== VARIABLEN ====================
+// --- Ampelsteuerung ---
+unsigned long startZeit = 0;          // Zeitpunkt (millis), an dem die aktuelle Phase begann
+int zustand = 0;                      // 0 = Ampel A grün, 1 = Ampel B grün
+unsigned long phasenZeit = 20000;     // Dauer einer Grünphase in Millisekunden (Standard 20 s)
+unsigned long letztesDisplayUpdate = 0; // Zeitpunkt der letzten LCD-Aktualisierung
+
+// --- Drehencoder ---
+int neueZeitSek = 20;                 // Wert, der gerade im Einstellmodus gedreht wird (Sekunden)
+int letzterCLK;                       // vorheriger Zustand von CLK, um Änderungen zu erkennen
+bool editModus = false;               // true = Zeit wird gerade eingestellt
+bool letzterSWZustand = HIGH;         // vorheriger Zustand des Encoder-Knopfs (Flankenerkennung)
+unsigned long letzterKlick = 0;       // Zeitpunkt des letzten Klicks (Entprellung)
+
+// --- Funk ---
+bool funkVorhanden = false;           // Funkmodul gefunden?
+bool verbunden = false;               // Sender gerade erreichbar?
+unsigned long letzterKontakt = 0;     // Zeitpunkt des letzten empfangenen Pakets
+bool funkT1 = false;                  // Taster 1 per Funk gedrückt? (Merker)
+bool funkT2 = false;                  // Taster 2 per Funk gedrückt? (Merker)
+
+// ==================== FUNK-FUNKTIONEN ====================
+
+// Liest angekommene Funkpakete (maximal 3 pro Aufruf, damit nie etwas hängt)
+void funkLesen() {
+  if (funkVorhanden == false) return;       // ohne Funkmodul nichts zu tun
+
+  for (int i = 0; i < 3; i++) {
+    if (radio.available() == false) return; // nichts mehr da -> fertig
+
+    byte paket = 255;                       // 255 = ungültiger Startwert
+    radio.read(&paket, sizeof(paket));      // Paket abholen
+    letzterKontakt = millis();              // jedes Paket (auch Herzschlag) = Lebenszeichen
+
+    if (paket == 1) {
+      funkT1 = true;                        // Merker setzen, loop() wertet ihn später aus
+      Serial.println("Funk: Taster 1 empfangen");
+    }
+    if (paket == 2) {
+      funkT2 = true;
+      Serial.println("Funk: Taster 2 empfangen");
+    }
+    // paket == 0 ist nur der Herzschlag -> keine weitere Aktion nötig
+  }
+}
+
+// Prüft, ob der Sender noch da ist, und meldet Änderungen im Monitor
+void verbindungPruefen() {
+  if (funkVorhanden == false) return;
+
+  // "Verbunden", wenn schon mal etwas kam UND das letzte Paket
+  // weniger als 3 Sekunden her ist (Sender schickt jede Sekunde)
+  bool jetztVerbunden = false;
+  if (letzterKontakt > 0 && millis() - letzterKontakt < 3000) {
+    jetztVerbunden = true;
+  }
+
+  // Nur bei Änderung eine Meldung ausgeben
+  if (jetztVerbunden != verbunden) {
+    verbunden = jetztVerbunden;
+    if (verbunden) {
+      Serial.println("Funkstatus: VERBUNDEN");
+    } else {
+      Serial.println("Funkstatus: GETRENNT (Ampel laeuft alleine weiter)");
+    }
+  }
+}
+
+// Wie delay(), liest aber nebenbei weiter den Funk.
+// Wichtig bei den Umschaltpausen, damit keine Pakete verloren gehen.
+void warte(unsigned long ms) {
+  unsigned long start = millis();
+  while (millis() - start < ms) {
+    funkLesen();
+  }
+}
+
+// Nach dem Umschalten alte Funk-Tastendrücke löschen,
+// sonst würde sofort wieder umgeschaltet
+void funkTasterLoeschen() {
+  funkT1 = false;
+  funkT2 = false;
+}
+
+// ==================== SETUP ====================
+// Läuft einmal beim Einschalten / Reset
+void setup() {
+  Serial.begin(9600);
+  lcd.init();                 // LCD starten
+  lcd.backlight();            // Hintergrundbeleuchtung an
+  pcf.begin();                // Port-Erweiterung starten
+
+  // PCF-Pins als Ausgang
+  pcf.pinMode(PCFArot, OUTPUT);
+  pcf.pinMode(PCFAgelb, OUTPUT);
+  pcf.pinMode(PCFAgruen, OUTPUT);
+  pcf.pinMode(PCFarot, OUTPUT);
+  pcf.pinMode(PCFagruen, OUTPUT);
+
+  // Arduino-Pins als Ausgang
+  pinMode(Brot, OUTPUT);
+  pinMode(Bgelb, OUTPUT);
+  pinMode(Bgruen, OUTPUT);
+  pinMode(brot, OUTPUT);
+  pinMode(bgruen, OUTPUT);
+
+  // Eingänge mit internem Pullup (Ruhezustand HIGH, gedrückt = LOW)
+  pinMode(T1, INPUT_PULLUP);
+  pinMode(T2, INPUT_PULLUP);
+  pinMode(pinCLK, INPUT_PULLUP);
+  pinMode(pinDT, INPUT_PULLUP);
+  pinMode(pinSW, INPUT_PULLUP);
+
+  // Startwerte des Encoders merken, damit nicht gleich eine "Änderung" erkannt wird
+  letzterCLK = digitalRead(pinCLK);
+  letzterSWZustand = digitalRead(pinSW);
+
+  // Funkmodul starten (nur wenn erlaubt, gefunden und angeschlossen)
+  if (FUNK_AKTIV == true && radio.begin() && radio.isChipConnected()) {
+    radio.setPALevel(RF24_PA_LOW);        // geringe Sendeleistung
+    radio.setDataRate(RF24_250KBPS);      // muss zum Sender passen
+    radio.openReadingPipe(1, adresse);    // auf dieser Adresse lauschen (Pipe 1)
+    radio.startListening();               // Empfangsmodus
+    funkVorhanden = true;
+    Serial.println("Funkmodul gefunden, warte auf Sender...");
+  } else {
+    funkVorhanden = false;
+    Serial.println("Funk nicht aktiv - Ampel laeuft nur mit den Tastern am Board.");
+  }
+
+  // Lampentest: alle LEDs 1 Sekunde an (so sieht man defekte LEDs sofort)
+  pcf.digitalWrite(PCFArot, LOW);         // PCF: LOW = AN
+  pcf.digitalWrite(PCFAgelb, LOW);
+  pcf.digitalWrite(PCFAgruen, LOW);
+  pcf.digitalWrite(PCFarot, LOW);
+  pcf.digitalWrite(PCFagruen, LOW);
+  digitalWrite(Brot, HIGH);               // Arduino: HIGH = AN
+  digitalWrite(Bgelb, HIGH);
+  digitalWrite(Bgruen, HIGH);
+  digitalWrite(brot, HIGH);
+  digitalWrite(bgruen, HIGH);
+  delay(1000);
+
+  // Alle LEDs aus
+  pcf.digitalWrite(PCFArot, HIGH);        // PCF: HIGH = AUS
+  pcf.digitalWrite(PCFAgelb, HIGH);
+  pcf.digitalWrite(PCFAgruen, HIGH);
+  pcf.digitalWrite(PCFarot, HIGH);
+  pcf.digitalWrite(PCFagruen, HIGH);
+  digitalWrite(Brot, LOW);                // Arduino: LOW = AUS
+  digitalWrite(Bgelb, LOW);
+  digitalWrite(Bgruen, LOW);
+  digitalWrite(brot, LOW);
+  digitalWrite(bgruen, LOW);
+
+  // Startzustand: Ampel A grün, Ampel B rot
+  pcf.digitalWrite(PCFAgruen, LOW);   // A grün
+  pcf.digitalWrite(PCFarot, LOW);     // A Fußgänger rot
+  digitalWrite(Brot, HIGH);           // B rot
+  digitalWrite(bgruen, HIGH);         // B Fußgänger grün
+
+  startZeit = millis();               // Zeitmessung der ersten Phase starten
+}
+
+// ==================== LOOP ====================
+// Läuft endlos. Aufbau: Eingaben lesen -> Display -> Funk -> Ampellogik.
+// Es wird nie lange blockiert (außer in den kurzen Umschaltsequenzen).
+void loop() {
+  unsigned long jetzt = millis();     // aktuelle Zeit für alle Vergleiche in diesem Durchlauf
+
+  // ---------- 1. Encoder-Knopf: Einstellmodus ein/aus ----------
+  bool swZustand = digitalRead(pinSW);
+  // Flanke: jetzt gedrückt (LOW), vorher nicht (HIGH)
+  if (swZustand == LOW && letzterSWZustand == HIGH) {
+    if (jetzt - letzterKlick > 250) {         // Entprellung: mindestens 250 ms Abstand
+      letzterKlick = jetzt;
+      editModus = !editModus;                 // Modus umschalten
+
+      if (editModus == true) {
+        // Einstellmodus betreten: aktuellen Wert als Startwert nehmen
+        neueZeitSek = phasenZeit / 1000;
+      } else {
+        // Einstellmodus verlassen: eingestellten Wert übernehmen
+        phasenZeit = (unsigned long)neueZeitSek * 1000;
+      }
+      lcd.clear();                            // Display leeren, da sich der Inhalt komplett ändert
+    }
+  }
+  letzterSWZustand = swZustand;
+
+  // ---------- 2. Encoder drehen: Zeit ändern ----------
+  if (editModus == true) {
+    int clk = digitalRead(pinCLK);
+    // Nur auf die fallende Flanke von CLK reagieren (HIGH -> LOW)
+    if (clk != letzterCLK && clk == LOW) {
+      // Ist DT bei dieser Flanke ungleich CLK, wurde in die eine Richtung
+      // gedreht, sonst in die andere
+      if (digitalRead(pinDT) != clk) {
+        if (neueZeitSek < 120) neueZeitSek++;   // Obergrenze 120 s
+      } else {
+        if (neueZeitSek > 5) neueZeitSek--;     // Untergrenze 5 s
+      }
+    }
+    letzterCLK = clk;
+  }
+
+  // ---------- 3. Display alle 200 ms aktualisieren ----------
+  // (nicht bei jedem Durchlauf, das würde flackern und bremsen)
+  if (jetzt - letztesDisplayUpdate >= 200) {
+    letztesDisplayUpdate = jetzt;
+
+    if (editModus == true) {
+      // Anzeige im Einstellmodus. Die Leerzeichen am Zeilenende
+      // überschreiben Reste vom vorherigen Text.
+      lcd.setCursor(0, 0);
+      lcd.print("ZEIT EINSTELLEN ");
+      lcd.setCursor(0, 1);
+      lcd.print("Wert: ");
+      lcd.print(neueZeitSek);
+      lcd.print("s [Klick OK]  ");
+    } else {
+      // Normalanzeige: Restzeit bis zum Wechsel
+      long restMs = phasenZeit - (jetzt - startZeit);
+      if (restMs < 0) restMs = 0;             // nicht negativ werden lassen
+      int restSek = restMs / 1000;
+
+      lcd.setCursor(0, 0);
+      lcd.print("Phase: Ampel    ");           // Zeile 0: Text...
+      if (zustand == 0) lcd.print("A ");        // ...und hinten A oder B
+      else              lcd.print("B ");
+      lcd.setCursor(0, 1);
+      lcd.print("Wechsel in: ");
+      lcd.print(restSek);
+      lcd.print("s    ");
+    }
+  }
+
+  // ---------- 4. Funk lesen und Verbindung prüfen ----------
+  funkLesen();
+  verbindungPruefen();
+
+  // Nur der Taster der aktuell grünen Ampel zählt: Ist A grün, ist
+  // Taster 2 egal (er würde nur B auf A schalten) und umgekehrt.
+  if (zustand == 0) funkT2 = false;
+  if (zustand == 1) funkT1 = false;
+
+  // ---------- 5. Ampelsteuerung ----------
+
+  // ZUSTAND 0: Ampel A grün -> wechseln zu Ampel B
+  if (zustand == 0) {
+    bool zeitAbgelaufen = (jetzt - startZeit >= phasenZeit);
+    // Taster am Board (LOW = gedrückt) ODER per Funk empfangen
+    bool tasterGedrueckt = (digitalRead(T1) == LOW) || funkT1;
+
+    if (zeitAbgelaufen || tasterGedrueckt) {
+      lcd.setCursor(0, 1);
+      lcd.print("Umschalten...   ");
+
+      // Ampel A: grün -> gelb (2 s)
+      pcf.digitalWrite(PCFAgruen, HIGH);    // grün aus
+      pcf.digitalWrite(PCFAgelb, LOW);      // gelb an
+      warte(2000);
+
+      // Ampel A: gelb -> rot (1,5 s Räumzeit, bevor B freigegeben wird)
+      pcf.digitalWrite(PCFAgelb, HIGH);     // gelb aus
+      pcf.digitalWrite(PCFArot, LOW);       // rot an
+      warte(1500);
+
+      // Fußgänger tauschen (A-Fußgänger auf grün, B-Fußgänger auf rot)
+      pcf.digitalWrite(PCFarot, HIGH);
+      pcf.digitalWrite(PCFagruen, LOW);
+      digitalWrite(bgruen, LOW);
+      digitalWrite(brot, HIGH);
+
+      // Ampel B: rot -> rot+gelb (Vorwarnung, 1 s)
+      digitalWrite(Bgelb, HIGH);
+      warte(1000);
+
+      // Ampel B: grün
+      digitalWrite(Brot, LOW);
+      digitalWrite(Bgelb, LOW);
+      digitalWrite(Bgruen, HIGH);
+
+      zustand = 1;                          // jetzt ist B grün
+      startZeit = millis();                 // Phasenzeit neu starten
+      funkTasterLoeschen();                 // während der Sequenz eingegangene Funkdrücke verwerfen
+    }
+  }
+
+  // ZUSTAND 1: Ampel B grün -> wechseln zu Ampel A (gespiegelter Ablauf)
+  else if (zustand == 1) {
+    bool zeitAbgelaufen = (jetzt - startZeit >= phasenZeit);
+    bool tasterGedrueckt = (digitalRead(T2) == LOW) || funkT2;
+
+    if (zeitAbgelaufen || tasterGedrueckt) {
+      lcd.setCursor(0, 1);
+      lcd.print("Umschalten...   ");
+
+      // Ampel B: grün -> gelb
+      digitalWrite(Bgruen, LOW);
+      digitalWrite(Bgelb, HIGH);
+      warte(2000);
+
+      // Ampel B: gelb -> rot
+      digitalWrite(Bgelb, LOW);
+      digitalWrite(Brot, HIGH);
+      warte(1500);
+
+      // Fußgänger tauschen (B-Fußgänger auf grün, A-Fußgänger auf rot)
+      digitalWrite(brot, LOW);
+      digitalWrite(bgruen, HIGH);
+      pcf.digitalWrite(PCFagruen, HIGH);
+      pcf.digitalWrite(PCFarot, LOW);
+
+      // Ampel A: rot -> rot+gelb (PCF: LOW = an)
+      pcf.digitalWrite(PCFAgelb, LOW);
+      warte(1000);
+
+      // Ampel A: grün
+      pcf.digitalWrite(PCFArot, HIGH);
+      pcf.digitalWrite(PCFAgelb, HIGH);
+      pcf.digitalWrite(PCFAgruen, LOW);
+
+      zustand = 0;                          // jetzt ist A grün
+      startZeit = millis();
+      funkTasterLoeschen();
+    }
+  }
+}
