@@ -1,0 +1,145 @@
+// =====================================================================
+// SENDER (Fernbedienung)
+// Aufgabe: Zwei Taster lesen und deren Druck per nRF24L01-Funkmodul
+// an den Ampel-Arduino schicken. Zusätzlich sendet er jede Sekunde
+// einen "Herzschlag", damit der Ampel-Arduino weiß: Sender ist noch da.
+//
+// Übertragene Pakete (je 1 Byte):
+//   0 = Herzschlag (nur "ich lebe noch")
+//   1 = Taster 1 wurde gedrückt
+//   2 = Taster 2 wurde gedrückt
+// =====================================================================
+
+#include <SPI.h>   // SPI-Bus: so redet der Arduino mit dem Funkmodul
+#include <RF24.h>  // Bibliothek für das nRF24L01-Funkmodul
+
+// ==================== BAUTEILE ====================
+// Funkmodul-Objekt anlegen. Die Zahlen sind die Pins für CE und CSN
+// (Steuerleitungen des Moduls). MOSI/MISO/SCK sind fest durch SPI belegt.
+RF24 radio(9, 10);                    // CE = Pin 9, CSN = Pin 10
+
+// "Telefonnummer" des Funkkanals. Sender und Empfänger müssen exakt
+// dieselbe Adresse benutzen, sonst hören sie einander nicht.
+// 6 Bytes = "AMPEL" (5 Buchstaben) + 1 Byte Textende.
+const byte adresse[6] = "AMPEL";      // Muss beim Empfänger gleich sein
+
+// ==================== PINS ====================
+const int T1 = 2;                     // Taster 1 (gegen GND geschaltet)
+const int T2 = 3;                     // Taster 2 (gegen GND geschaltet)
+
+// ==================== VARIABLEN ====================
+bool funkVorhanden = false;           // Wurde das Funkmodul beim Start gefunden?
+bool empfaengerDa = false;            // Hat der Ampel-Arduino zuletzt bestätigt (ACK)?
+bool statusBekannt = false;           // Wurde schon mal ein Status ausgegeben? (für die erste Meldung)
+
+// Zustand der Taster im vorherigen loop()-Durchlauf.
+// Nötig, um nur die FLANKE (Moment des Drückens) zu erkennen und nicht
+// dauerhaft zu senden, solange der Taster gehalten wird.
+// HIGH = nicht gedrückt (wegen INPUT_PULLUP)
+bool letzterT1 = HIGH;
+bool letzterT2 = HIGH;
+
+unsigned long letzterHeartbeat = 0;   // Zeitpunkt (millis) des letzten Herzschlags
+
+// ==================== FUNKTIONEN ====================
+
+// Schickt ein Byte per Funk. Rückgabe: true = Empfänger hat es bestätigt.
+bool senden(byte zeichen) {
+  // Ohne Funkmodul gibt es nichts zu senden
+  if (funkVorhanden == false) return false;
+
+  // radio.write sendet das Byte und wartet auf die automatische
+  // Bestätigung (ACK) des Empfängers. true = ACK kam an.
+  // Bei fehlendem ACK wird automatisch wiederholt (siehe setRetries im Setup).
+  bool angekommen = radio.write(&zeichen, sizeof(zeichen));
+
+  // Status nur ausgeben, wenn er sich ändert (sonst würde der
+  // Serielle Monitor jede Sekunde zugemüllt)
+  if (statusBekannt == false || angekommen != empfaengerDa) {
+    statusBekannt = true;
+    empfaengerDa = angekommen;
+    if (angekommen) {
+      Serial.println("Ampel-Arduino: ERREICHBAR");
+    } else {
+      Serial.println("Ampel-Arduino: NICHT ERREICHBAR");
+    }
+  }
+  return angekommen;
+}
+
+// Schickt einen Tastendruck. Bei Misserfolg bis zu 5 Versuche,
+// damit ein einzelner Funkaussetzer den Tastendruck nicht verschluckt.
+void tasteSenden(byte nummer) {
+  for (int versuch = 0; versuch < 5; versuch++) {
+    if (senden(nummer) == true) {
+      // Erfolgreich bestätigt -> Meldung und Funktion beenden
+      Serial.print("Taster ");
+      Serial.print(nummer);
+      Serial.println(" gesendet");
+      return;
+    }
+    delay(20);   // kurze Pause vor dem nächsten Versuch
+  }
+  // Alle 5 Versuche fehlgeschlagen
+  Serial.print("Taster ");
+  Serial.print(nummer);
+  Serial.println(" konnte NICHT gesendet werden");
+}
+
+// ==================== SETUP ====================
+// Läuft einmal beim Einschalten / Reset
+void setup() {
+  Serial.begin(9600);                 // Serieller Monitor für Statusmeldungen
+
+  // Interne Pullup-Widerstände: Pin liegt im Ruhezustand auf HIGH,
+  // beim Drücken wird er gegen GND gezogen -> LOW = gedrückt
+  pinMode(T1, INPUT_PULLUP);
+  pinMode(T2, INPUT_PULLUP);
+
+  // radio.begin() startet das Modul, isChipConnected() prüft, ob
+  // wirklich ein nRF24L01 antwortet (Verdrahtung/Stromversorgung OK?)
+  if (radio.begin() && radio.isChipConnected()) {
+    radio.setPALevel(RF24_PA_LOW);    // geringe Sendeleistung (reicht im Raum, stabiler bei schwacher Stromversorgung)
+    radio.setDataRate(RF24_250KBPS);  // niedrigste Datenrate = größte Reichweite/Zuverlässigkeit
+    radio.setRetries(5, 15);          // bei fehlendem ACK: Wartezeit 5*250µs, bis zu 15 automatische Wiederholungen
+    radio.openWritingPipe(adresse);   // Zieladresse, an die gesendet wird
+    radio.stopListening();            // Sendemodus (nicht Empfangsmodus)
+    funkVorhanden = true;
+    Serial.println("Funkmodul gefunden (Sender).");
+  } else {
+    // funkVorhanden bleibt false -> senden() tut dann nichts
+    Serial.println("Funkmodul NICHT gefunden - Verdrahtung und Strom pruefen!");
+  }
+}
+
+// ==================== LOOP ====================
+// Läuft endlos
+void loop() {
+  unsigned long jetzt = millis();     // Zeit seit Start in Millisekunden
+
+  // ---------- Herzschlag: jede Sekunde eine 0 senden ----------
+  // Der Empfänger wertet jedes Paket als Lebenszeichen und erkennt
+  // so, ob der Sender noch in Reichweite ist.
+  // (Ohne delay gelöst, damit die Taster nicht blockiert werden.)
+  if (jetzt - letzterHeartbeat >= 1000) {
+    letzterHeartbeat = jetzt;
+    senden(0);
+  }
+
+  // ---------- Taster 1 ----------
+  bool t1 = digitalRead(T1);
+  // Flanke erkennen: jetzt gedrückt (LOW), vorher nicht (HIGH)
+  if (t1 == LOW && letzterT1 == HIGH) {
+    tasteSenden(1);
+    delay(30);                        // einfache Entprellung (Kontakt "prellt" kurz)
+  }
+  letzterT1 = t1;                     // Zustand für nächsten Durchlauf merken
+
+  // ---------- Taster 2 ----------
+  bool t2 = digitalRead(T2);
+  if (t2 == LOW && letzterT2 == HIGH) {
+    tasteSenden(2);
+    delay(30);
+  }
+  letzterT2 = t2;
+}
